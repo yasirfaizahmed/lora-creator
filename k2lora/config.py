@@ -48,13 +48,18 @@ class PrepareConfig(_Strict):
 
 
 class CaptionConfig(_Strict):
-    # claude: Anthropic API (no GPU anywhere). qwen_modal: Qwen3-VL on a Modal GPU.
-    # existing: keep .txt captions that sit next to your images (trigger is enforced).
-    backend: Literal["claude", "qwen_modal", "existing"] = "claude"
+    # claude: Anthropic API (no GPU anywhere). local: Qwen3-VL on your own GPU (see `local:`).
+    # qwen_modal: Qwen3-VL on a Modal GPU. existing: keep .txt captions next to your images (trigger is enforced).
+    backend: Literal["claude", "local", "qwen_modal", "existing"] = "claude"
     model: str = "claude-opus-5-5"
     effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    # Open-weights VLM for the local and qwen_modal backends. Krea 2's text encoder is Qwen3-VL, so
+    # Qwen3-VL captions match its vocabulary. Use Qwen/Qwen3-VL-4B-Instruct on GPUs under ~10 GB.
     qwen_model: str = "Qwen/Qwen3-VL-8B-Instruct"
     qwen_gpu: str = "L40S"
+    # local only: auto picks bf16 with >= 22 GB of VRAM, otherwise NF4 4-bit (bitsandbytes).
+    local_quantize: Literal["auto", "none", "8bit", "4bit"] = "auto"
+    local_max_side: int = 1024      # images are downscaled to this long side before the VLM sees them
     profile_sample_size: int = 12   # images shown together to build the character profile
     concurrency: int = 4
     max_caption_words: int = 90
@@ -66,7 +71,8 @@ class CaptionConfig(_Strict):
 
 
 class TrainConfig(_Strict):
-    backend: Literal["modal", "fal"] = "modal"
+    # modal: ai-toolkit on a Modal cloud GPU. local: ai-toolkit on your GPU (see `local:`). fal: managed trainer.
+    backend: Literal["modal", "local", "fal"] = "modal"
     base_model: str = "krea/Krea-2-Raw"
     steps: Union[int, Literal["auto"]] = "auto"
     lr: float = 1e-4
@@ -84,9 +90,14 @@ class TrainConfig(_Strict):
     max_sample_prompts: int = 4   # prompts rendered at every sample_every step (Turbo eval uses all)
     sample_guidance: float = 3.5
     seed: int = 42
-    # Quantize transformer + text encoder (needed on <48GB cards, costs a little quality).
-    quantize: bool = False
-    cache_text_embeddings: bool = False
+    # Memory settings. With train.backend=local, local.vram_preset fills in whichever of these you
+    # do not set yourself, based on your GPU's VRAM.
+    quantize: bool = False               # 8-bit transformer + text encoder (needed under ~40 GB)
+    cache_text_embeddings: bool = False  # encode captions once, then unload the 4B text encoder
+    low_vram: Optional[bool] = None      # default: same as quantize
+    layer_offloading: bool = False       # stream layers from system RAM (16 GB cards; slow, needs 64 GB+ RAM)
+    layer_offloading_transformer_percent: float = 1.0
+    layer_offloading_text_encoder_percent: float = 1.0
     gpu: str = "H100"
     timeout_hours: float = 6.0
     # fal only: learning rate override (fal recommends 3e-4..7e-4) and raw extra arguments.
@@ -96,6 +107,8 @@ class TrainConfig(_Strict):
 
 class EvalConfig(_Strict):
     enabled: bool = True
+    # auto: on your GPU when train.backend is local, otherwise on Modal.
+    backend: Literal["auto", "modal", "local"] = "auto"
     model: str = "krea/Krea-2-Turbo"
     steps: int = 8
     guidance: float = 1.0        # Turbo is CFG-distilled: 1.0 == no CFG
@@ -116,6 +129,23 @@ class ModalConfig(_Strict):
     environment: Optional[str] = None
 
 
+class LocalConfig(_Strict):
+    """Your own NVIDIA GPU: ai-toolkit in its own Python environment, or in the official Docker image."""
+
+    # native: an ai-toolkit checkout with its own venv (`k2lora setup-local` creates it).
+    # docker: the official ostris/aitoolkit image (needs the NVIDIA Container Toolkit).
+    runner: Literal["native", "docker"] = "native"
+    aitk_dir: str = "~/ai-toolkit"
+    aitk_ref: str = "512459554fec9f66efc3cad148b54cdebd530e98"  # ai-toolkit 0.14.2, the commit setup-local checks out
+    python: str = ""                 # default: <aitk_dir>/venv/bin/python (Scripts\\python.exe on Windows)
+    docker_image: str = "ostris/aitoolkit:0.14.2"
+    docker_args: list[str] = Field(default_factory=list)  # extra `docker run` arguments
+    hf_home: str = ""                # docker: host Hugging Face cache to mount (default $HF_HOME or ~/.cache/huggingface)
+    gpu_index: int = 0               # which GPU (sets CUDA_VISIBLE_DEVICES)
+    # auto: choose memory settings from detected VRAM. none: use the train.* values exactly as written.
+    vram_preset: Literal["auto", "80gb", "48gb", "32gb", "24gb", "16gb", "none"] = "auto"
+
+
 class PipelineConfig(_Strict):
     project: str
     input_dir: str
@@ -126,6 +156,7 @@ class PipelineConfig(_Strict):
     train: TrainConfig = Field(default_factory=TrainConfig)
     eval: EvalConfig = Field(default_factory=EvalConfig)
     modal: ModalConfig = Field(default_factory=ModalConfig)
+    local: LocalConfig = Field(default_factory=LocalConfig)
 
     # Resolved at load time: directory that holds the YAML file.
     base_dir: Path = Field(default=Path("."), exclude=True)
@@ -153,6 +184,12 @@ class PipelineConfig(_Strict):
     @property
     def outputs_dir(self) -> Path:
         return self.run_dir / "outputs"
+
+    @property
+    def eval_backend(self) -> str:
+        if self.eval.backend != "auto":
+            return self.eval.backend
+        return "local" if self.train.backend == "local" else "modal"
 
 
 def _resolve(base: Path, p: str) -> Path:
@@ -188,24 +225,32 @@ prepare:
   dedupe_threshold: 4
 
 caption:
-  backend: claude             # claude | qwen_modal | existing
+  backend: claude             # claude | local (Qwen3-VL on your GPU) | qwen_modal | existing
   model: claude-opus-5-5
   effort: medium
+  qwen_model: Qwen/Qwen3-VL-8B-Instruct   # for local / qwen_modal
   omit_identity_traits: true  # let the trigger absorb fixed traits (face, eyes, ...)
 
 train:
-  backend: modal              # modal (ai-toolkit on a cloud GPU) | fal (managed)
+  backend: modal              # modal (cloud GPU) | local (your GPU) | fal (managed)
   base_model: krea/Krea-2-Raw # train on Raw ...
   steps: auto                 # ~100 steps/image, clamped to 1250..3000
   lr: 1.0e-4
   rank: 32
-  gpu: H100
+  gpu: H100                   # modal only
 
 eval:
   enabled: true
+  backend: auto               # auto (local if train.backend is local, else modal) | modal | local
   model: krea/Krea-2-Turbo    # ... run on Turbo (Krea's recommendation)
   steps: 8
   guidance: 1.0
+
+local:                        # used by any stage set to `local`
+  runner: native              # native (ai-toolkit venv, `k2lora setup-local`) | docker (ostris/aitoolkit image)
+  aitk_dir: ~/ai-toolkit
+  vram_preset: auto           # auto | 80gb | 48gb | 32gb | 24gb | 16gb | none
+  gpu_index: 0
 
 modal:
   app_name: k2-lora

@@ -3,7 +3,7 @@
 Writes, inside the run directory:
   character_profile.json  - what the character is (pass 1)
   dataset/<image>.txt     - one training caption per image (what ai-toolkit reads)
-  captions.jsonl          - per-image structured labels (shot, view, outfit, issues, ...)
+  captions.jsonl          - per-image structured labels (shot, view, outfit, issues, lint, ...)
   sample_prompts.json     - test prompts used for training samples and Turbo evaluation
   excluded/               - images the captioner flagged as unusable (when drop_flagged)
 """
@@ -21,6 +21,7 @@ from pathlib import Path
 from ..config import PipelineConfig, derive_trigger
 from ..prepare import read_manifest
 from .backends import VisionBackend, make_backend
+from .lint import fix_caption, lint_caption
 from .prompts import PROFILE_SYSTEM, caption_system, caption_user_text, profile_user_text
 from .schema import TRIGGER_PLACEHOLDER, CharacterProfile, ImageCaption
 
@@ -47,6 +48,7 @@ class CaptionSummary:
     cached: int
     failed: int
     excluded: int
+    lint_flagged: int = 0
 
 
 def _sha256(path: Path) -> str:
@@ -118,7 +120,6 @@ def build_test_prompts(cfg: PipelineConfig, profile: CharacterProfile | None, tr
 
 def run_captioning(cfg: PipelineConfig, backend: VisionBackend | None = None) -> CaptionSummary:
     cc = cfg.caption
-    run_dir = cfg.run_dir
     _restore_excluded(cfg)
 
     manifest = {e.output: e for e in read_manifest(cfg) if e.status == "kept" and e.output}
@@ -127,9 +128,6 @@ def run_captioning(cfg: PipelineConfig, backend: VisionBackend | None = None) ->
     if not images:
         raise RuntimeError("no prepared images; run the prepare stage first")
 
-    profile_path = run_dir / "character_profile.json"
-    profile: CharacterProfile | None = None
-
     # ---------------------------------------------------------------- existing captions
     if cc.backend == "existing":
         trigger = resolve_trigger(cfg, None)
@@ -137,13 +135,28 @@ def run_captioning(cfg: PipelineConfig, backend: VisionBackend | None = None) ->
         records = []
         for img in images:
             src = manifest[img.name].source_caption or ""
-            final = finalize_caption(src or f"{TRIGGER_PLACEHOLDER}, a {class_word}", trigger, class_word)
+            final = finalize_caption(fix_caption(src) or f"{TRIGGER_PLACEHOLDER}, a {class_word}", trigger, class_word)
             img.with_suffix(".txt").write_text(final + "\n", encoding="utf-8")
-            records.append({"image": img.name, "caption": final, "label": None, "error": None})
+            lint = lint_caption(final, trigger=trigger, omit_identity=False, max_words=cc.max_caption_words)
+            records.append({"image": img.name, "caption": final, "label": None, "error": None, "lint": lint})
         _write_outputs(cfg, records, None, trigger, class_word)
-        return CaptionSummary(trigger, class_word, len(images), len(images), 0, 0, 0)
+        return CaptionSummary(trigger, class_word, len(images), len(images), 0, 0, 0,
+                              sum(bool(r["lint"]) for r in records))
 
+    own_backend = backend is None
     backend = backend or make_backend(cfg)
+    try:
+        return _caption_with(cfg, backend, images, manifest)
+    finally:
+        if own_backend and hasattr(backend, "close"):
+            backend.close()  # frees the GPU before training starts
+
+
+def _caption_with(cfg: PipelineConfig, backend: VisionBackend, images: list[Path], manifest: dict) -> CaptionSummary:
+    cc = cfg.caption
+    run_dir = cfg.run_dir
+    profile_path = run_dir / "character_profile.json"
+    profile: CharacterProfile | None = None
 
     # ---------------------------------------------------------------- pass 1: profile
     sample = _evenly_spaced(images, cc.profile_sample_size)
@@ -198,9 +211,12 @@ def run_captioning(cfg: PipelineConfig, backend: VisionBackend | None = None) ->
             label, error = cache[key]["label"], None
 
         if label:
-            final = finalize_caption(label["caption"], trigger, class_word)
+            final = finalize_caption(fix_caption(label["caption"]), trigger, class_word)
         else:
-            final = finalize_caption(manifest[img.name].source_caption or f"{TRIGGER_PLACEHOLDER}, a {class_word}", trigger, class_word)
+            final = finalize_caption(fix_caption(manifest[img.name].source_caption or "") or f"{TRIGGER_PLACEHOLDER}, a {class_word}",
+                                     trigger, class_word)
+        lint = lint_caption(final, trigger=trigger, identity_traits=profile.identity_traits,
+                            omit_identity=cc.omit_identity_traits, max_words=cc.max_caption_words)
 
         drop = bool(label) and cc.drop_flagged and (not label["keep"] or not label["character_present"])
         if drop:
@@ -210,15 +226,15 @@ def run_captioning(cfg: PipelineConfig, backend: VisionBackend | None = None) ->
             excluded += 1
         else:
             img.with_suffix(".txt").write_text(final + "\n", encoding="utf-8")
-        records.append(
-            {"image": img.name, "cache_key": key if label else None, "caption": final, "label": label, "error": error, "excluded": drop}
-        )
+        records.append({"image": img.name, "cache_key": key if label else None, "caption": final, "label": label,
+                        "error": error, "excluded": drop, "lint": lint})
 
     _write_outputs(cfg, records, profile, trigger, class_word)
     kept = len(images) - excluded
     if kept < 5:
         log.warning("only %d training images remain; 15-40 varied images is a good target", kept)
-    return CaptionSummary(trigger, class_word, len(images), len(todo) - failed, len(images) - len(todo), failed, excluded)
+    flagged = sum(bool(r["lint"]) for r in records if not r["excluded"])
+    return CaptionSummary(trigger, class_word, len(images), len(todo) - failed, len(images) - len(todo), failed, excluded, flagged)
 
 
 def _write_outputs(cfg: PipelineConfig, records: list[dict], profile: CharacterProfile | None, trigger: str, class_word: str) -> None:
