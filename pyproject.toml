@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "k2lora"
+version = "0.1.0"
+description = "End-to-end character LoRA pipeline for Krea 2: dataset prep, auto-captioning, remote training on Krea 2 Raw, evaluation on Krea 2 Turbo."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pillow>=10.0",
+    "imagehash>=4.3",
+    "pyyaml>=6.0",
+    "pydantic>=2.6",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+claude = ["anthropic>=2.21"]
+modal = ["modal>=1.7"]
+fal = ["fal-client>=0.7"]
+all = ["anthropic>=2.21", "modal>=1.7", "fal-client>=0.7"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+k2lora = "k2lora.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["k2lora*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

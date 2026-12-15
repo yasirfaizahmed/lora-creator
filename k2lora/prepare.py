@@ -1,0 +1,184 @@
+"""Stage 1: ingest a folder of character images into a clean training set.
+
+- fixes EXIF rotation, flattens transparency, converts to RGB
+- rejects unreadable / too-small / extreme-aspect images
+- removes near-duplicates with a perceptual hash (keeps the larger copy)
+- downsizes (never upscales) to `max_side` and writes numbered files
+- writes manifest.jsonl describing every input and what happened to it
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import shutil
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from PIL import Image, ImageOps
+
+from .config import PipelineConfig
+
+log = logging.getLogger(__name__)
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+@dataclass
+class ManifestEntry:
+    source: str
+    status: str                      # kept | rejected | duplicate
+    reason: str = ""
+    output: str = ""                 # file name inside dataset/
+    sha256: str = ""
+    phash: str = ""
+    width: int = 0
+    height: int = 0
+    out_width: int = 0
+    out_height: int = 0
+    duplicate_of: str = ""
+    source_caption: Optional[str] = None  # .txt sitting next to the source, if any
+    extra: dict = field(default_factory=dict)
+
+
+def _hex_color(s: str) -> tuple[int, int, int]:
+    s = s.lstrip("#")
+    return tuple(int(s[i : i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "-", s).strip("-").lower()[:40] or "img"
+
+
+def _load_rgb(path: Path, bg: tuple[int, int, int]) -> Image.Image:
+    with Image.open(path) as im:
+        im.load()
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            im = im.convert("RGBA")
+            canvas = Image.new("RGB", im.size, bg)
+            canvas.paste(im, mask=im.split()[-1])
+            return canvas
+        return im.convert("RGB")
+
+
+def list_images(folder: Path) -> list[Path]:
+    return sorted(
+        p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS and not p.name.startswith(".")
+    )
+
+
+def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
+    import imagehash  # local import keeps `k2lora --help` fast
+
+    pc = cfg.prepare
+    src_dir = cfg.input_path
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"input_dir does not exist: {src_dir}")
+
+    out_dir = cfg.dataset_dir
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+
+    bg = _hex_color(pc.alpha_background)
+    sources = list_images(src_dir)
+    if not sources:
+        raise ValueError(f"no images found in {src_dir} (supported: {sorted(IMAGE_EXTS)})")
+
+    entries: list[ManifestEntry] = []
+    candidates: list[tuple[ManifestEntry, Image.Image, "imagehash.ImageHash"]] = []
+    seen_sha: dict[str, str] = {}
+
+    for path in sources:
+        rel = str(path.relative_to(src_dir))
+        entry = ManifestEntry(source=rel, status="rejected")
+        txt = path.with_suffix(".txt")
+        if txt.exists():
+            entry.source_caption = txt.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            raw = path.read_bytes()
+            entry.sha256 = hashlib.sha256(raw).hexdigest()
+            img = _load_rgb(path, bg)
+        except Exception as e:  # corrupt or unsupported file
+            entry.reason = f"unreadable: {type(e).__name__}: {e}"
+            entries.append(entry)
+            continue
+
+        w, h = img.size
+        entry.width, entry.height = w, h
+        if entry.sha256 in seen_sha:
+            entry.status, entry.reason, entry.duplicate_of = "duplicate", "identical file", seen_sha[entry.sha256]
+            entries.append(entry)
+            continue
+        seen_sha[entry.sha256] = rel
+        if min(w, h) < pc.min_side:
+            entry.reason = f"too small ({w}x{h} < min_side {pc.min_side})"
+            entries.append(entry)
+            continue
+        if max(w, h) / min(w, h) > pc.max_aspect:
+            entry.reason = f"aspect ratio {max(w, h) / min(w, h):.2f} > {pc.max_aspect}"
+            entries.append(entry)
+            continue
+
+        ph = imagehash.phash(img)
+        entry.phash = str(ph)
+        candidates.append((entry, img, ph))
+        entries.append(entry)
+
+    # Near-duplicate removal: biggest images first so the best copy survives.
+    kept: list[tuple[ManifestEntry, Image.Image, "imagehash.ImageHash"]] = []
+    for entry, img, ph in sorted(candidates, key=lambda c: -(c[1].size[0] * c[1].size[1])):
+        dup = None
+        if pc.dedupe_threshold > 0:
+            dup = next((k for k in kept if (ph - k[2]) <= pc.dedupe_threshold), None)
+        if dup is not None:
+            entry.status, entry.reason, entry.duplicate_of = "duplicate", f"near-duplicate (phash Δ={ph - dup[2]})", dup[0].source
+            continue
+        kept.append((entry, img, ph))
+
+    # Write in original order so numbering is stable and human-friendly.
+    kept.sort(key=lambda c: c[0].source)
+    for idx, (entry, img, _) in enumerate(kept, start=1):
+        w, h = img.size
+        scale = min(1.0, pc.max_side / max(w, h))
+        if scale < 1.0:
+            img = img.resize((round(w * scale), round(h * scale)), Image.LANCZOS)
+        name = f"{idx:04d}_{_slug(Path(entry.source).stem)}.{pc.format}"
+        dst = out_dir / name
+        if pc.format == "jpg":
+            img.save(dst, "JPEG", quality=pc.jpeg_quality, subsampling=0)
+        else:
+            img.save(dst, "PNG", optimize=True)
+        entry.status, entry.output = "kept", name
+        entry.out_width, entry.out_height = img.size
+
+    manifest = cfg.run_dir / "manifest.jsonl"
+    with open(manifest, "w", encoding="utf-8") as f:
+        for e in entries:
+            f.write(json.dumps(asdict(e)) + "\n")
+
+    n_kept = sum(e.status == "kept" for e in entries)
+    log.info(
+        "prepare: %d inputs -> %d kept, %d duplicates, %d rejected",
+        len(entries), n_kept,
+        sum(e.status == "duplicate" for e in entries),
+        sum(e.status == "rejected" for e in entries),
+    )
+    if n_kept == 0:
+        raise ValueError("no usable images after filtering; see manifest.jsonl for reasons")
+    return entries
+
+
+def read_manifest(cfg: PipelineConfig) -> list[ManifestEntry]:
+    path = cfg.run_dir / "manifest.jsonl"
+    if not path.exists():
+        return []
+    return [ManifestEntry(**json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def kept_images(cfg: PipelineConfig) -> list[Path]:
+    return [cfg.dataset_dir / e.output for e in read_manifest(cfg) if e.status == "kept" and e.output]

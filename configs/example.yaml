@@ -1,0 +1,75 @@
+# Full reference config: every key with its default value. Generated from k2lora/config.py.
+project: mira
+input_dir: ./images
+work_dir: runs
+character:
+  trigger: mira_k2
+  name: Mira
+  class_word: ''
+  notes: ''
+prepare:
+  min_side: 512
+  max_side: 2048
+  max_aspect: 3.0
+  dedupe_threshold: 4
+  format: jpg
+  jpeg_quality: 95
+  alpha_background: '#ffffff'
+caption:
+  backend: claude
+  model: claude-opus-5-5
+  effort: medium
+  qwen_model: Qwen/Qwen3-VL-8B-Instruct
+  qwen_gpu: L40S
+  profile_sample_size: 12
+  concurrency: 4
+  max_caption_words: 90
+  omit_identity_traits: true
+  num_test_prompts: 8
+  drop_flagged: true
+train:
+  backend: modal
+  base_model: krea/Krea-2-Raw
+  steps: auto
+  lr: 0.0001
+  rank: 32
+  alpha: 32
+  batch_size: 1
+  gradient_accumulation: 1
+  optimizer: adamw8bit
+  resolutions:
+  - 512
+  - 768
+  - 1024
+  caption_dropout: 0.05
+  timestep_type: linear
+  save_every: 250
+  sample_every: 250
+  sample_steps: 30
+  max_sample_prompts: 4
+  sample_guidance: 3.5
+  seed: 42
+  quantize: false
+  cache_text_embeddings: false
+  gpu: H100
+  timeout_hours: 6.0
+  fal_learning_rate: 0.0005
+  fal_extra_args: {}
+eval:
+  enabled: true
+  model: krea/Krea-2-Turbo
+  steps: 8
+  guidance: 1.0
+  width: 1024
+  height: 1024
+  lora_strength: 1.0
+  seed: 1234
+  compare_baseline: true
+  gpu: H100
+  extra_prompts: []
+modal:
+  app_name: k2-lora
+  volume: k2-lora-data
+  hf_secret: huggingface
+  aitk_image: ostris/aitoolkit:0.14.2
+  environment: null
