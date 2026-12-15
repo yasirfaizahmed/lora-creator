@@ -17,7 +17,21 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .config import default_config_yaml, derive_trigger, load_config
+from .config import PipelineConfig, default_config_yaml, derive_trigger, load_config
+
+
+class ConfigMissing(SystemExit):
+    pass
+
+
+def _config(args) -> PipelineConfig:
+    path = Path(args.config)
+    if not path.exists():
+        print(f"config file not found: {path.resolve()}\n"
+              "  create one with `k2lora init <your_images_folder> --name \"Name\"`, or copy configs/local.yaml "
+              "to k2lora.yaml (everything on your GPU), or pass -c <file>", file=sys.stderr)
+        raise ConfigMissing(2)
+    return load_config(path)
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -52,7 +66,7 @@ def cmd_init(args) -> int:
 
 
 def cmd_doctor(args) -> int:
-    cfg = load_config(args.config)
+    cfg = _config(args)
     ok = True
 
     def line(good: bool, what: str, fix: str = "") -> None:
@@ -144,8 +158,14 @@ def _doctor_local(cfg, line) -> None:
 def cmd_setup_local(args) -> int:
     from .local_env import MIN_DRIVER_CU130, LocalEnv, detect_gpus, setup_steps
 
-    cfg = load_config(args.config)
+    if Path(args.config).exists():
+        cfg = load_config(args.config)
+    else:  # installing ai-toolkit does not need a project yet: use the default `local:` settings
+        cfg = PipelineConfig(project="setup", input_dir=".")
+        cfg.base_dir = Path.cwd()
     env = LocalEnv(cfg)
+    print(f"runner: {cfg.local.runner}, ai-toolkit: " + (cfg.local.docker_image if env.docker else str(env.aitk_dir))
+          + ("" if Path(args.config).exists() else f"  (defaults; {args.config} not found)"))
     gpus = detect_gpus()
     if not gpus:
         print("warning: nvidia-smi found no NVIDIA GPU; local training and captioning need one", file=sys.stderr)
@@ -182,7 +202,7 @@ def _importable(mod: str) -> bool:
 def cmd_status(args) -> int:
     from .runner import Pipeline
 
-    cfg = load_config(args.config)
+    cfg = _config(args)
     p = Pipeline(cfg)
     print(f"run dir: {cfg.run_dir}")
     for name in ("prepare", "caption", "audit", "train", "fetch", "eval", "report"):
@@ -265,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .runner import Pipeline
 
-    cfg = load_config(args.config)
+    cfg = _config(args)
     p = Pipeline(cfg)
     try:
         if args.cmd == "prepare":
