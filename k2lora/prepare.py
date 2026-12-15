@@ -14,6 +14,8 @@ import json
 import logging
 import re
 import shutil
+import statistics
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -69,6 +71,49 @@ def list_images(folder: Path) -> list[Path]:
     return sorted(
         p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS and not p.name.startswith(".")
     )
+
+
+# Files that sit next to images on purpose and are not worth mentioning.
+_SIDECAR_EXTS = {".txt", ".json", ".jsonl", ".yaml", ".yml", ".md", ".ini", ".db", ".xmp"}
+
+
+def ignored_files(folder: Path) -> Counter:
+    """Extensions of files that prepare skips (e.g. .heic, .gif), counted."""
+    return Counter(
+        p.suffix.lower() or "(no extension)"
+        for p in folder.rglob("*")
+        if p.is_file() and not p.name.startswith(".")
+        and p.suffix.lower() not in IMAGE_EXTS and p.suffix.lower() not in _SIDECAR_EXTS
+    )
+
+
+def reject_summary(entries: list[ManifestEntry], pc) -> list[str]:
+    """One line per reject reason with numbers and what to do about it."""
+    rejected = [e for e in entries if e.status == "rejected"]
+    lines: list[str] = []
+    small = [e for e in rejected if e.reason.startswith("too small")]
+    if small:
+        sides = sorted(min(e.width, e.height) for e in small)
+        lines.append(
+            f"{len(small)} too small: short side {sides[0]}-{sides[-1]} px (median {int(statistics.median(sides))}), "
+            f"need >= {pc.min_side}. Use larger originals, or lower prepare.min_side in k2lora.yaml "
+            f"(384 still trains; much below that hurts detail). Example: {small[0].source}"
+        )
+    aspect = [e for e in rejected if e.reason.startswith("aspect")]
+    if aspect:
+        lines.append(
+            f"{len(aspect)} too long/narrow (ratio > {pc.max_aspect}). Crop them, or raise prepare.max_aspect. "
+            f"Example: {aspect[0].source}"
+        )
+    bad = [e for e in rejected if e.reason.startswith("unreadable")]
+    if bad:
+        kinds = Counter(e.reason.split(":")[1].strip() for e in bad)
+        lines.append(
+            f"{len(bad)} unreadable ({', '.join(f'{n}x {k}' for k, n in kinds.most_common())}). Often a HEIC/AVIF "
+            f"file saved with a .jpg name, or a half-downloaded file; open and re-save as JPG/PNG. "
+            f"Example: {bad[0].source} -> {bad[0].reason}"
+        )
+    return lines
 
 
 def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
@@ -168,8 +213,22 @@ def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
         sum(e.status == "duplicate" for e in entries),
         sum(e.status == "rejected" for e in entries),
     )
-    if n_kept == 0:
-        raise ValueError("no usable images after filtering; see manifest.jsonl for reasons")
+    problems = reject_summary(entries, pc)
+    for line in problems:
+        log.warning("prepare: %s", line)
+    skipped = ignored_files(src_dir)
+    if skipped:
+        log.warning(
+            "prepare: skipped %d file(s) with unsupported types (%s); convert them to JPG/PNG to use them",
+            sum(skipped.values()), ", ".join(f"{n}x {ext}" for ext, n in skipped.most_common()),
+        )
+    if problems:
+        log.info("prepare: per-image reasons are in %s", manifest)
+    if n_kept < max(1, pc.min_images):
+        raise ValueError(
+            f"only {n_kept} usable image(s) out of {len(entries)}; need at least {max(1, pc.min_images)} "
+            f"(15-40 is ideal). Fix what the lines above point at, then run `k2lora prepare --force`."
+        )
     return entries
 
 

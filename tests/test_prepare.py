@@ -1,5 +1,7 @@
 import shutil
 
+import pytest
+
 from PIL import Image
 
 from k2lora.prepare import kept_images, prepare_dataset, read_manifest
@@ -39,3 +41,25 @@ def test_prepare_is_repeatable(cfg):
     a = [e.output for e in prepare_dataset(cfg)]
     b = [e.output for e in prepare_dataset(cfg)]
     assert a == b
+
+
+def test_prepare_explains_rejects_and_stops_when_too_few_survive(cfg, image_dir, caplog):
+    for p in image_dir.glob("shot_*.jpg"):
+        p.unlink()
+    for i in range(8):
+        make_image(image_dir / f"thumb_{i}.jpg", size=(300 + 10 * i, 450), seed=i)
+    make_image(image_dir / "good.jpg", size=(900, 1200), seed=50)
+    (image_dir / "broken.jpg").write_bytes(b"not an image")
+    (image_dir / "phone.heic").write_bytes(b"heic bytes")
+
+    with caplog.at_level("INFO", logger="k2lora"), pytest.raises(ValueError, match="only 1 usable image"):
+        prepare_dataset(cfg)
+    text = caplog.text
+    assert "8 too small: short side 300-370 px" in text and "prepare.min_side" in text
+    assert "1 unreadable (1x UnidentifiedImageError)" in text
+    assert "skipped 1 file(s) with unsupported types (1x .heic)" in text
+    assert "manifest.jsonl" in text
+    assert sum(e.status == "rejected" for e in read_manifest(cfg)) == 9  # manifest still written
+
+    cfg.prepare.min_side = 256
+    assert sum(e.status == "kept" for e in prepare_dataset(cfg)) == 9

@@ -41,6 +41,7 @@ class PrepareConfig(_Strict):
     min_side: int = 512          # reject images whose short side is below this
     max_side: int = 2048         # downscale (never upscale) to this long side
     max_aspect: float = 3.0      # reject panoramas / strips beyond this ratio
+    min_images: int = 5          # stop if fewer than this survive (15-40 is the sweet spot)
     dedupe_threshold: int = 4    # perceptual-hash Hamming distance; 0 disables
     format: Literal["jpg", "png"] = "jpg"
     jpeg_quality: int = 95
@@ -223,7 +224,7 @@ character:
   notes: ""                   # optional hints, e.g. "the red scarf is part of her identity"
 
 prepare:
-  min_side: 512
+  min_side: 512               # shorter images are rejected; 384 is usable if that's all you have
   max_side: 2048
   dedupe_threshold: 4
 
