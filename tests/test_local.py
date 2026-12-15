@@ -7,6 +7,7 @@ The fake ai-toolkit (tests/fake_aitk.py) runs as a real subprocess through the r
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 import pytest
@@ -99,8 +100,9 @@ def test_native_command_and_runtime(cfg, tmp_path):
     cfg.local.aitk_dir = str(tmp_path / "aitk")
     env = LocalEnv(cfg)
     cmd, e, cwd = env.command(["k2lora.gpu.vlm", "--serve"])
-    assert cmd[0].endswith("venv/bin/python") and cwd == str(tmp_path / "aitk")
-    runtime = e["PYTHONPATH"].split(":")[0]
+    assert cmd[0] == str(env.venv_python) and cwd == str(tmp_path / "aitk")
+    assert env.venv_python.parent.name in ("bin", "Scripts")
+    runtime = e["PYTHONPATH"].split(os.pathsep)[0]
     assert sorted(p.name for p in (tmp_path / "runs" / "mira" / ".k2lora_runtime").rglob("*.py")) == \
         ["__init__.py", "__init__.py", "aitk_runner.py", "vlm.py"]
     assert runtime.startswith(str(cfg.run_dir / ".k2lora_runtime"))

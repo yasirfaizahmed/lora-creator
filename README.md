@@ -47,7 +47,8 @@ Then pick where the GPU work runs (or both).
 ### Option A: your own GPU
 
 Requirements: an NVIDIA GPU and **driver 580 or newer**, because ai-toolkit 0.14.2 uses PyTorch 2.13 with CUDA 13
-wheels. Use Linux or WSL2; native Windows works for ai-toolkit, but k2lora's local mode is not tested there.
+wheels. Linux, WSL2 and native Windows all work with ai-toolkit (`setup-local` runs ai-toolkit's documented
+install on each); k2lora's local mode has been tested on Linux only so far.
 
 | VRAM | training preset (`local.vram_preset: auto`) | what it sets |
 |---|---|---|

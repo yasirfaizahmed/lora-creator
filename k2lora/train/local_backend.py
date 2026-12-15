@@ -114,7 +114,9 @@ class LocalBackend:
         )
         kwargs: dict = {}
         if IS_WINDOWS:
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            # Own process group (Ctrl+C here does not reach it) and a hidden console of its own, which
+            # ai-toolkit inherits, so closing this window does not stop training and no window pops up.
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True  # survives Ctrl+C and closing the terminal
         with open(run_root / "runner.log", "ab") as out:
