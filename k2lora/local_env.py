@@ -77,18 +77,21 @@ def gpu_for(cfg: PipelineConfig) -> Optional[GPUInfo]:
 
 
 # ----------------------------------------------------------------------------- VRAM presets
-# Starting points for Krea 2 (12B transformer + Qwen3-VL-4B text encoder), from ai-toolkit's own
-# guidance (quantize + low_vram on 24 GB). They are not measured by k2lora; watch the first run and
-# adjust. Any train.* key you set yourself wins over the preset.
+# Starting points for Krea 2 (12B transformer, ~23 GB in bf16, + Qwen3-VL-4B text encoder). They use
+# ai-toolkit features (8-bit qfloat8 or 4-bit uint4 weight-only quantization, low_vram parking on the CPU,
+# cached text embeddings) but are not measured by k2lora; watch the first run and adjust. Any train.*
+# key you set yourself wins over the preset. If a card still runs out of memory, layer_offloading
+# streams the transformer from system RAM (slow).
+_LOW = {"quantize": True, "low_vram": True, "cache_text_embeddings": True}
 VRAM_PRESETS: dict[str, dict] = {
     "80gb": {},
     "48gb": {"cache_text_embeddings": True},
     "32gb": {"quantize": True, "cache_text_embeddings": True},
-    "24gb": {"quantize": True, "low_vram": True, "cache_text_embeddings": True},
-    "16gb": {"quantize": True, "low_vram": True, "cache_text_embeddings": True, "layer_offloading": True,
-             "resolutions": [512, 768]},
+    "24gb": dict(_LOW),                                         # ai-toolkit's own 24 GB recipe (8-bit)
+    "16gb": {**_LOW, "qtype": "uint4"},                         # ~6.6 GB of transformer weights
+    "12gb": {**_LOW, "qtype": "uint4", "resolutions": [512, 768]},
 }
-_TIERS = [(70, "80gb"), (40, "48gb"), (28, "32gb"), (20, "24gb"), (14, "16gb")]
+_TIERS = [(70, "80gb"), (40, "48gb"), (28, "32gb"), (20, "24gb"), (14, "16gb"), (11, "12gb")]
 
 
 def preset_for_vram(total_gib: float) -> Optional[str]:
@@ -108,8 +111,9 @@ def apply_vram_preset(cfg: PipelineConfig, gpu: Optional[GPUInfo]) -> tuple[Pipe
         name = preset_for_vram(gpu.total_gib)
         if name is None:
             raise RuntimeError(
-                f"{gpu.name} has {gpu.total_gib:.0f} GB of VRAM. Krea 2 is a 12B model: LoRA training needs about "
-                "16 GB at the very least. Use train.backend: modal for training (captioning can stay local).")
+                f"{gpu.name} has {gpu.total_gib:.0f} GB of VRAM; the smallest preset (12gb: 4-bit transformer) needs "
+                "about 11 GB. Try local.vram_preset: 12gb with train.layer_offloading: true (slow, needs plenty of "
+                "system RAM), or train.backend: modal (captioning can stay local).")
     explicit = cfg.train.model_fields_set
     updates = {k: v for k, v in VRAM_PRESETS[name].items() if k not in explicit}
     train = cfg.train.model_copy(update=updates)

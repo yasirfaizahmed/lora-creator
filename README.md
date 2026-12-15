@@ -51,15 +51,26 @@ wheels. Use Linux or WSL2; native Windows works for ai-toolkit, but k2lora's loc
 
 | VRAM | training preset (`local.vram_preset: auto`) | what it sets |
 |---|---|---|
-| 70 GB+ (A100/H100 80GB) | `80gb` | bf16, nothing offloaded |
+| 70 GB+ (A100/H100 80GB) | `80gb` | bf16, nothing quantized |
 | 40-70 GB (A6000, L40S, 6000 Ada) | `48gb` | bf16, text embeddings cached (text encoder unloaded) |
 | 28-40 GB (RTX 5090) | `32gb` | 8-bit transformer and text encoder, cached text embeddings |
 | 20-28 GB (RTX 3090 / 4090) | `24gb` | 8-bit + `low_vram` + cached text embeddings (ai-toolkit's own 24 GB recipe) |
-| 14-20 GB (RTX 4060 Ti 16GB, 4080) | `16gb` | as 24 GB, plus layer offloading to system RAM and 512/768 buckets only. Slow; needs 64 GB+ RAM. |
-| under 14 GB | – | not enough for a 12B model: train on Modal, caption locally |
+| 14-20 GB (RTX 4060 Ti 16GB, 4080) | `16gb` | **4-bit** transformer (`qtype: uint4`), 8-bit text encoder, `low_vram`, cached text embeddings |
+| 11-14 GB (RTX 3060 12GB, 4070, 5070) | `12gb` | as 16 GB, with 512/768 buckets only |
+| under 11 GB | – | train on Modal and caption locally, or try `12gb` plus `train.layer_offloading: true` (slow) |
 
-These presets are starting points taken from ai-toolkit's guidance; k2lora has not measured them on each card.
-Any `train.*` memory key you set yourself overrides the preset.
+Why 12 GB works: Krea 2 Raw's transformer is 12B parameters, about 23 GB in bf16. ai-toolkit's 4-bit weight-only
+quantization (`uint4`, groups of 64, any CUDA GPU) brings that to about 6.6 GB. The text encoder is only needed to
+encode the captions once, and the VAE latents are cached on disk, so training holds little more than the 4-bit
+transformer, the LoRA and gradient-checkpointed activations. The LoRA learns against a 4-bit base (as in QLoRA)
+and is then used on the full-precision Turbo model, which costs a little fidelity compared with 8-bit or bf16
+training. Loading quantizes the bf16 weights, so we estimate 32 GB or more of system RAM. The first run downloads
+Krea 2 Raw (the 23 GB transformer plus the 4B text encoder and the VAE), and the eval downloads Turbo as well.
+
+These presets are starting points built from ai-toolkit's features; k2lora has not measured them on each card.
+Any `train.*` memory key you set yourself overrides the preset. If you hit out-of-memory, drop to
+`resolutions: [512]`, then try `layer_offloading: true`. The Turbo eval uses the same settings; set
+`eval.backend: modal` if it is too slow on your card.
 
 Install ai-toolkit once. `native` (the default) clones it at the pinned commit into `~/ai-toolkit` with its own
 venv, separate from k2lora's environment. `local.runner: docker` pulls the official image instead (this needs the
@@ -178,8 +189,8 @@ all-local example: [`configs/local.yaml`](configs/local.yaml). The settings that
 - `caption.omit_identity_traits`: on by default. Turn it off for very small or inconsistent datasets.
 - `train.backend`: `local`, `modal` or `fal`. `train.steps: auto` is about 100 steps per image, clamped to
   1250-3000. Also `rank` (32), `lr` (1e-4), `resolutions` ([512, 768, 1024]) and `gpu` (Modal, H100).
-- Memory: `train.quantize`, `cache_text_embeddings`, `low_vram`, `layer_offloading`. Chosen by
-  `local.vram_preset` for local runs; on Modal, set `quantize: true` for GPUs under 48 GB.
+- Memory: `train.quantize`, `qtype` (`qfloat8` or `uint4`), `cache_text_embeddings`, `low_vram`, `layer_offloading`.
+  Chosen by `local.vram_preset` for local runs; on Modal, set `quantize: true` for GPUs under 48 GB.
 - `local`: `runner` (`native` / `docker`), `aitk_dir`, `python`, `docker_image`, `gpu_index`, `vram_preset`.
 - `eval.backend`: `auto` (local when training is local, otherwise Modal), `local` or `modal`.
 - `train.backend: fal`: managed training on `fal-ai/krea-2-trainer`. Only `images_data_url`, `steps`, `learning_rate`

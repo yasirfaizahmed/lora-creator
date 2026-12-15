@@ -210,7 +210,8 @@ class Pipeline:
             t = eff.train
             log.info("train: %s on %s (%s, preset %s: quantize=%s, cache_text_embeddings=%s, layer_offloading=%s, "
                      "resolutions=%s), %d steps, %d images. Logs: %s", "resumed" if resume else "started",
-                     lb.gpu() or f"GPU {self.cfg.local.gpu_index}", self.cfg.local.runner, preset, t.quantize,
+                     lb.gpu() or f"GPU {self.cfg.local.gpu_index}", self.cfg.local.runner, preset,
+                     t.qtype if t.quantize else False,
                      t.cache_text_embeddings, t.layer_offloading, t.resolutions, steps, n, run_root / "train.log")
         else:
             from .train.fal_backend import FalBackend

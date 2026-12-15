@@ -92,7 +92,10 @@ class TrainConfig(_Strict):
     seed: int = 42
     # Memory settings. With train.backend=local, local.vram_preset fills in whichever of these you
     # do not set yourself, based on your GPU's VRAM.
-    quantize: bool = False               # 8-bit transformer + text encoder (needed under ~40 GB)
+    quantize: bool = False               # quantize the transformer + text encoder (needed under ~40 GB)
+    # ai-toolkit qtype for the 12B transformer when quantize is on: qfloat8 (8-bit, ~12 GB of weights) or
+    # uint4 (4-bit weight-only, ~6.6 GB, any CUDA GPU; what makes 12-16 GB cards work). The text encoder stays 8-bit.
+    qtype: str = "qfloat8"
     cache_text_embeddings: bool = False  # encode captions once, then unload the 4B text encoder
     low_vram: Optional[bool] = None      # default: same as quantize
     layer_offloading: bool = False       # stream layers from system RAM (16 GB cards; slow, needs 64 GB+ RAM)
@@ -143,7 +146,7 @@ class LocalConfig(_Strict):
     hf_home: str = ""                # docker: host Hugging Face cache to mount (default $HF_HOME or ~/.cache/huggingface)
     gpu_index: int = 0               # which GPU (sets CUDA_VISIBLE_DEVICES)
     # auto: choose memory settings from detected VRAM. none: use the train.* values exactly as written.
-    vram_preset: Literal["auto", "80gb", "48gb", "32gb", "24gb", "16gb", "none"] = "auto"
+    vram_preset: Literal["auto", "80gb", "48gb", "32gb", "24gb", "16gb", "12gb", "none"] = "auto"
 
 
 class PipelineConfig(_Strict):
@@ -249,7 +252,7 @@ eval:
 local:                        # used by any stage set to `local`
   runner: native              # native (ai-toolkit venv, `k2lora setup-local`) | docker (ostris/aitoolkit image)
   aitk_dir: ~/ai-toolkit
-  vram_preset: auto           # auto | 80gb | 48gb | 32gb | 24gb | 16gb | none
+  vram_preset: auto           # auto | 80gb | 48gb | 32gb | 24gb | 16gb | 12gb | none
   gpu_index: 0
 
 modal:

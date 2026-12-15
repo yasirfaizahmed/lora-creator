@@ -16,6 +16,7 @@ train:
   steps: auto
   # Memory settings come from local.vram_preset; anything you set here wins, e.g.
   # quantize: true
+  # qtype: uint4              # 4-bit transformer (the 12gb / 16gb presets)
   # resolutions: [512, 768]
 
 eval:
@@ -24,5 +25,5 @@ eval:
 local:
   runner: native              # native (ai-toolkit venv) | docker (ostris/aitoolkit image)
   aitk_dir: ~/ai-toolkit
-  vram_preset: auto           # auto | 80gb | 48gb | 32gb | 24gb | 16gb | none
+  vram_preset: auto           # auto | 80gb | 48gb | 32gb | 24gb | 16gb | 12gb | none
   gpu_index: 0

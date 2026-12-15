@@ -32,6 +32,8 @@ def model_options(tc, name_or_path: str | None = None) -> dict[str, Any]:
         "quantize_te": tc.quantize,
         "low_vram": tc.quantize if tc.low_vram is None else tc.low_vram,
     }
+    if tc.quantize and tc.qtype != "qfloat8":
+        opts["qtype"] = tc.qtype  # transformer only; qtype_te keeps ai-toolkit's 8-bit default
     if name_or_path:
         opts = {"name_or_path": name_or_path, **opts}
     if tc.layer_offloading:

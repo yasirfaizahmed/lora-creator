@@ -24,11 +24,12 @@ from .conftest import FakeBackend
 from .fake_aitk import make_fake_aitk
 
 RTX4090 = GPUInfo(0, "NVIDIA GeForce RTX 4090", 23.99, "580.95.05")
+RTX3060 = GPUInfo(0, "NVIDIA GeForce RTX 3060", 11.99, "580.95.05")
 
 
 # ----------------------------------------------------------------------------- presets
 @pytest.mark.parametrize("gib,name", [(80, "80gb"), (48, "48gb"), (32, "32gb"), (24, "24gb"), (23.99, "24gb"),
-                                      (16, "16gb"), (12, None)])
+                                      (16, "16gb"), (11.99, "12gb"), (10.75, None)])
 def test_preset_for_vram(gib, name):
     assert preset_for_vram(gib) == name
 
@@ -43,19 +44,27 @@ def test_apply_preset_keeps_explicit_settings(tmp_path):
 
     small = PipelineConfig(project="p", input_dir=".", train={"backend": "local"})
     eff16, _ = apply_vram_preset(small, GPUInfo(0, "RTX 4060 Ti", 16, "580.1"))
-    assert eff16.train.layer_offloading and eff16.train.resolutions == [512, 768]
-    opts = model_options(eff16.train)
-    assert opts["layer_offloading"] is True and opts["quantize"] is True
+    assert eff16.train.qtype == "uint4" and eff16.train.resolutions == [512, 768, 1024]
 
-    with pytest.raises(RuntimeError, match="16 GB"):
-        apply_vram_preset(small, GPUInfo(0, "RTX 3060", 12, "580.1"))
+    eff12, name12 = apply_vram_preset(small, GPUInfo(0, "RTX 3060", 11.99, "580.1"))
+    assert name12 == "12gb" and eff12.train.resolutions == [512, 768] and not eff12.train.layer_offloading
+    opts = model_options(eff12.train)
+    assert opts["quantize"] and opts["quantize_te"] and opts["low_vram"] and opts["qtype"] == "uint4"
+    assert "layer_offloading" not in opts
+    assert "qtype" not in model_options(apply_vram_preset(small, RTX4090)[0].train)  # 8-bit default
+
+    offload = small.model_copy(update={"train": small.train.model_copy(update={"layer_offloading": True})})
+    assert model_options(offload.train)["layer_offloading"] is True
+
+    with pytest.raises(RuntimeError, match="11 GB"):
+        apply_vram_preset(small, GPUInfo(0, "RTX 2080 Ti", 10.75, "580.1"))
     none = small.model_copy(update={"local": small.local.model_copy(update={"vram_preset": "none"})})
     assert apply_vram_preset(none, None)[0] is none
 
 
 def test_vlm_quantization():
     assert vlm_quantization("auto", RTX4090) == "none"
-    assert vlm_quantization("auto", GPUInfo(0, "RTX 4070", 12, "580")) == "4bit"
+    assert vlm_quantization("auto", RTX3060) == "4bit"
     assert vlm_quantization("8bit", None) == "8bit"
     with pytest.raises(RuntimeError):
         vlm_quantization("auto", None)
@@ -178,3 +187,17 @@ def test_local_crash_then_resume(local_pipeline, cfg):
     assert p.state.remote["run_id"] != run_id
     fresh = json.loads((cfg.outputs_dir / p.state.remote["run_id"] / "status.json").read_text())
     assert fresh["attempt"] == 1 and fresh["state"] == "done"
+
+
+def test_local_run_on_12gb_card(local_pipeline, cfg, monkeypatch):
+    p, _ = local_pipeline
+    monkeypatch.setattr(local_backend_mod, "gpu_for", lambda c: RTX3060)
+    p.run(poll_seconds=0.05)
+    rem = p.state.remote
+    assert rem["vram_preset"] == "12gb" and p.state.done("report")
+    run_root = cfg.outputs_dir / rem["run_id"]
+    proc = yaml.safe_load((run_root / "aitk_config.yaml").read_text())["config"]["process"][0]
+    assert proc["model"]["qtype"] == "uint4" and proc["model"]["low_vram"] and proc["model"]["quantize_te"]
+    assert proc["datasets"][0]["resolution"] == [512, 768] and proc["train"]["cache_text_embeddings"]
+    index = json.loads((run_root / "eval" / "index.json").read_text())
+    assert index["settings"]["model_options"]["qtype"] == "uint4"

@@ -51,6 +51,7 @@ train:
   # from your GPU's VRAM unless you set them here.
   # resolutions: [512, 768, 1024]   (the 16gb preset uses [512, 768])
   # quantize: false
+  # qtype: qfloat8                     (transformer; uint4 = 4-bit for 12-16 GB cards)
   # cache_text_embeddings: false
   # low_vram: null
   # layer_offloading: false

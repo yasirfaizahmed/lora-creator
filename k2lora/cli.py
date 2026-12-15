@@ -120,7 +120,8 @@ def _doctor_local(cfg, line) -> None:
             try:
                 eff, preset = apply_vram_preset(cfg, gpu)
                 t = eff.train
-                print(f"  [ok] training memory preset '{preset}': quantize={t.quantize}, low_vram={t.low_vram}, "
+                q = f"{t.qtype} (transformer)" if t.quantize else "off"
+                print(f"  [ok] training memory preset '{preset}': quantize={q}, low_vram={t.low_vram}, "
                       f"cache_text_embeddings={t.cache_text_embeddings}, layer_offloading={t.layer_offloading}, "
                       f"resolutions={t.resolutions}")
             except RuntimeError as e:
