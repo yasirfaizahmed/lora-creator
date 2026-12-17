@@ -9,6 +9,8 @@ character:
   notes: ''
 prepare:
   min_side: 512
+  upscale_small: true
+  upscale_min_side: 128
   max_side: 2048
   max_aspect: 3.0
   min_images: 5

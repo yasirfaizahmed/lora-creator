@@ -3,7 +3,8 @@
 - fixes EXIF rotation, flattens transparency, converts to RGB
 - rejects unreadable / too-small / extreme-aspect images
 - removes near-duplicates with a perceptual hash (keeps the larger copy)
-- downsizes (never upscales) to `max_side` and writes numbered files
+- upscales images whose short side is below `min_side` (but at least `upscale_min_side`)
+- downsizes to `max_side` and writes numbered files
 - writes manifest.jsonl describing every input and what happened to it
 """
 
@@ -94,10 +95,11 @@ def reject_summary(entries: list[ManifestEntry], pc) -> list[str]:
     small = [e for e in rejected if e.reason.startswith("too small")]
     if small:
         sides = sorted(min(e.width, e.height) for e in small)
+        need, knob = (pc.upscale_min_side, "upscale_min_side") if pc.upscale_small else (pc.min_side, "min_side")
         lines.append(
             f"{len(small)} too small: short side {sides[0]}-{sides[-1]} px (median {int(statistics.median(sides))}), "
-            f"need >= {pc.min_side}. Use larger originals, or lower prepare.min_side in k2lora.yaml "
-            f"(384 still trains; much below that hurts detail). Example: {small[0].source}"
+            f"need >= {need}. Use larger originals, or lower prepare.{knob} in k2lora.yaml "
+            f"(upscaling beyond ~4x mostly adds blur). Example: {small[0].source}"
         )
     aspect = [e for e in rejected if e.reason.startswith("aspect")]
     if aspect:
@@ -160,8 +162,10 @@ def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
             entries.append(entry)
             continue
         seen_sha[entry.sha256] = rel
-        if min(w, h) < pc.min_side:
-            entry.reason = f"too small ({w}x{h} < min_side {pc.min_side})"
+        floor = min(pc.min_side, pc.upscale_min_side) if pc.upscale_small else pc.min_side
+        if min(w, h) < floor:
+            knob = "upscale_min_side" if pc.upscale_small else "min_side"
+            entry.reason = f"too small ({w}x{h} < {knob} {floor})"
             entries.append(entry)
             continue
         if max(w, h) / min(w, h) > pc.max_aspect:
@@ -187,11 +191,16 @@ def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
 
     # Write in original order so numbering is stable and human-friendly.
     kept.sort(key=lambda c: c[0].source)
+    upscaled: list[float] = []
     for idx, (entry, img, _) in enumerate(kept, start=1):
         w, h = img.size
-        scale = min(1.0, pc.max_side / max(w, h))
-        if scale < 1.0:
-            img = img.resize((round(w * scale), round(h * scale)), Image.LANCZOS)
+        scale = pc.min_side / min(w, h) if min(w, h) < pc.min_side else 1.0  # upscale small ones to min_side
+        scale = min(scale, pc.max_side / max(w, h))                          # never past max_side
+        if scale != 1.0:
+            img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
+        if scale > 1.0:
+            entry.extra["upscaled"] = round(scale, 3)
+            upscaled.append(scale)
         name = f"{idx:04d}_{_slug(Path(entry.source).stem)}.{pc.format}"
         dst = out_dir / name
         if pc.format == "jpg":
@@ -213,6 +222,13 @@ def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
         sum(e.status == "duplicate" for e in entries),
         sum(e.status == "rejected" for e in entries),
     )
+    if upscaled:
+        heavy = sum(f > 2.0 for f in upscaled)
+        log.info(
+            "prepare: upscaled %d image(s) to a %d px short side (x%.2f-x%.2f)%s",
+            len(upscaled), pc.min_side, min(upscaled), max(upscaled),
+            f"; {heavy} by more than 2x will look soft, so prefer larger originals for those" if heavy else "",
+        )
     problems = reject_summary(entries, pc)
     for line in problems:
         log.warning("prepare: %s", line)

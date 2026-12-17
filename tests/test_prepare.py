@@ -13,7 +13,7 @@ def test_prepare_filters_dedupes_and_resizes(cfg, image_dir):
     cfg.prepare.max_side = 1000
     shutil.copy(image_dir / "shot_1.jpg", image_dir / "exact_copy.jpg")              # identical bytes
     Image.open(image_dir / "shot_2.jpg").resize((850, 1039)).save(image_dir / "near.jpg", quality=70)  # near-dup
-    make_image(image_dir / "tiny.png", size=(200, 200), seed=99)                       # too small
+    make_image(image_dir / "tiny.png", size=(100, 100), seed=99)                       # too small to upscale
     make_image(image_dir / "strip.png", size=(2400, 600), seed=98)                     # aspect 4:1
     make_image(image_dir / "alpha.png", size=(800, 800), seed=97, mode="RGBA")         # transparency
     (image_dir / "broken.jpg").write_bytes(b"not an image")
@@ -43,7 +43,26 @@ def test_prepare_is_repeatable(cfg):
     assert a == b
 
 
+def test_prepare_upscales_small_images_to_min_side(cfg, image_dir, caplog):
+    make_image(image_dir / "small.jpg", size=(300, 450), seed=40)   # x1.71 -> 512x768
+    make_image(image_dir / "thumb.jpg", size=(200, 200), seed=41)   # x2.56 -> 512x512
+    with caplog.at_level("INFO", logger="k2lora"):
+        by_src = {e.source: e for e in prepare_dataset(cfg)}
+    for src, size in [("small.jpg", (512, 768)), ("thumb.jpg", (512, 512))]:
+        e = by_src[src]
+        assert e.status == "kept" and (e.out_width, e.out_height) == size and e.extra["upscaled"] > 1
+        with Image.open(cfg.dataset_dir / e.output) as im:
+            assert im.size == size
+    assert all(min(e.out_width, e.out_height) >= 512 for e in by_src.values() if e.status == "kept")
+    assert "upscaled 2 image(s) to a 512 px short side" in caplog.text and "1 by more than 2x" in caplog.text
+
+    cfg.prepare.upscale_small = False
+    by_src = {e.source: e for e in prepare_dataset(cfg)}
+    assert by_src["small.jpg"].status == "rejected" and "min_side 512" in by_src["small.jpg"].reason
+
+
 def test_prepare_explains_rejects_and_stops_when_too_few_survive(cfg, image_dir, caplog):
+    cfg.prepare.upscale_small = False
     for p in image_dir.glob("shot_*.jpg"):
         p.unlink()
     for i in range(8):

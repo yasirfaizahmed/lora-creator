@@ -38,7 +38,9 @@ class CharacterConfig(_Strict):
 
 
 class PrepareConfig(_Strict):
-    min_side: int = 512          # reject images whose short side is below this
+    min_side: int = 512          # short side every kept image must reach
+    upscale_small: bool = True   # upscale images below min_side (instead of rejecting them) ...
+    upscale_min_side: int = 128  # ... if their short side is at least this; smaller ones are still rejected
     max_side: int = 2048         # downscale (never upscale) to this long side
     max_aspect: float = 3.0      # reject panoramas / strips beyond this ratio
     min_images: int = 5          # stop if fewer than this survive (15-40 is the sweet spot)
@@ -224,7 +226,8 @@ character:
   notes: ""                   # optional hints, e.g. "the red scarf is part of her identity"
 
 prepare:
-  min_side: 512               # shorter images are rejected; 384 is usable if that's all you have
+  min_side: 512               # shorter images are upscaled to this (Lanczos) ...
+  upscale_min_side: 128       # ... unless shorter than this: those are rejected. upscale_small: false rejects all < min_side
   max_side: 2048
   dedupe_threshold: 4
 
