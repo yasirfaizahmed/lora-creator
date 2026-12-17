@@ -24,6 +24,28 @@ def resolve_steps(cfg: PipelineConfig, n_images: int) -> int:
     return auto_steps(n_images) if cfg.train.steps == "auto" else int(cfg.train.steps)
 
 
+def model_options(tc, name_or_path: str | None = None) -> dict[str, Any]:
+    """The `model:` block: arch plus the memory settings (shared by training and the eval engine)."""
+    opts: dict[str, Any] = {
+        "arch": "krea2",
+        "quantize": tc.quantize,
+        "quantize_te": tc.quantize,
+        "low_vram": tc.quantize if tc.low_vram is None else tc.low_vram,
+    }
+    if tc.quantize and tc.qtype != "qfloat8":
+        opts["qtype"] = tc.qtype  # transformer only; qtype_te keeps ai-toolkit's 8-bit default
+    if name_or_path:
+        opts = {"name_or_path": name_or_path, **opts}
+    if tc.layer_offloading:
+        # ai-toolkit switches qfloat8 to float8 itself when offloading
+        opts.update(
+            layer_offloading=True,
+            layer_offloading_transformer_percent=tc.layer_offloading_transformer_percent,
+            layer_offloading_text_encoder_percent=tc.layer_offloading_text_encoder_percent,
+        )
+    return opts
+
+
 def build_aitk_config(
     cfg: PipelineConfig,
     *,
@@ -71,13 +93,7 @@ def build_aitk_config(
             "dtype": "bf16",
             "cache_text_embeddings": tc.cache_text_embeddings,
         },
-        "model": {
-            "name_or_path": tc.base_model,
-            "arch": "krea2",
-            "quantize": tc.quantize,
-            "quantize_te": tc.quantize,
-            "low_vram": tc.quantize,
-        },
+        "model": model_options(tc, name_or_path=tc.base_model),
         "sample": {
             "sampler": "flowmatch",
             "sample_every": tc.sample_every,

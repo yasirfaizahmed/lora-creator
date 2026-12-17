@@ -48,6 +48,9 @@ def run_audit(cfg: PipelineConfig) -> tuple[str, list[str]]:
     if failed:
         warnings.append(f"{len(failed)} image(s) fell back to a minimal caption because captioning failed: {', '.join(failed[:5])}")
     excluded = [r["image"] for r in records if r.get("excluded")]
+    linted = [r for r in records if r.get("lint") and not r.get("excluded")]
+    if linted:
+        warnings.append(f"{len(linted)} caption(s) need a look (see 'Caption review' in audit.md).")
 
     profile = {}
     pp = cfg.run_dir / "character_profile.json"
@@ -80,6 +83,11 @@ def run_audit(cfg: PipelineConfig) -> tuple[str, list[str]]:
             "",
         ]
     lines += ["## Warnings", ""] + ([f"- {w}" for w in warnings] or ["- none"]) + [""]
+    if linted:
+        lines += ["## Caption review", "",
+                  "Automatic checks flagged these captions. Edit the .txt files in the dataset folder if you agree, "
+                  "then continue (`k2lora run`).", ""]
+        lines += [f"- `{r['image']}`: {'; '.join(r['lint'])}" for r in linted] + [""]
     lines += ["## Captions", ""] + [f"- `{p.name}`: {p.with_suffix('.txt').read_text(encoding='utf-8').strip()}" for p in train]
     report = "\n".join(lines) + "\n"
     (cfg.run_dir / "audit.md").write_text(report, encoding="utf-8")

@@ -3,7 +3,8 @@
 - fixes EXIF rotation, flattens transparency, converts to RGB
 - rejects unreadable / too-small / extreme-aspect images
 - removes near-duplicates with a perceptual hash (keeps the larger copy)
-- downsizes (never upscales) to `max_side` and writes numbered files
+- upscales images whose short side is below `min_side` (but at least `upscale_min_side`)
+- downsizes to `max_side` and writes numbered files
 - writes manifest.jsonl describing every input and what happened to it
 """
 
@@ -14,6 +15,8 @@ import json
 import logging
 import re
 import shutil
+import statistics
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -71,6 +74,50 @@ def list_images(folder: Path) -> list[Path]:
     )
 
 
+# Files that sit next to images on purpose and are not worth mentioning.
+_SIDECAR_EXTS = {".txt", ".json", ".jsonl", ".yaml", ".yml", ".md", ".ini", ".db", ".xmp"}
+
+
+def ignored_files(folder: Path) -> Counter:
+    """Extensions of files that prepare skips (e.g. .heic, .gif), counted."""
+    return Counter(
+        p.suffix.lower() or "(no extension)"
+        for p in folder.rglob("*")
+        if p.is_file() and not p.name.startswith(".")
+        and p.suffix.lower() not in IMAGE_EXTS and p.suffix.lower() not in _SIDECAR_EXTS
+    )
+
+
+def reject_summary(entries: list[ManifestEntry], pc) -> list[str]:
+    """One line per reject reason with numbers and what to do about it."""
+    rejected = [e for e in entries if e.status == "rejected"]
+    lines: list[str] = []
+    small = [e for e in rejected if e.reason.startswith("too small")]
+    if small:
+        sides = sorted(min(e.width, e.height) for e in small)
+        need, knob = (pc.upscale_min_side, "upscale_min_side") if pc.upscale_small else (pc.min_side, "min_side")
+        lines.append(
+            f"{len(small)} too small: short side {sides[0]}-{sides[-1]} px (median {int(statistics.median(sides))}), "
+            f"need >= {need}. Use larger originals, or lower prepare.{knob} in k2lora.yaml "
+            f"(upscaling beyond ~4x mostly adds blur). Example: {small[0].source}"
+        )
+    aspect = [e for e in rejected if e.reason.startswith("aspect")]
+    if aspect:
+        lines.append(
+            f"{len(aspect)} too long/narrow (ratio > {pc.max_aspect}). Crop them, or raise prepare.max_aspect. "
+            f"Example: {aspect[0].source}"
+        )
+    bad = [e for e in rejected if e.reason.startswith("unreadable")]
+    if bad:
+        kinds = Counter(e.reason.split(":")[1].strip() for e in bad)
+        lines.append(
+            f"{len(bad)} unreadable ({', '.join(f'{n}x {k}' for k, n in kinds.most_common())}). Often a HEIC/AVIF "
+            f"file saved with a .jpg name, or a half-downloaded file; open and re-save as JPG/PNG. "
+            f"Example: {bad[0].source} -> {bad[0].reason}"
+        )
+    return lines
+
+
 def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
     import imagehash  # local import keeps `k2lora --help` fast
 
@@ -115,8 +162,10 @@ def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
             entries.append(entry)
             continue
         seen_sha[entry.sha256] = rel
-        if min(w, h) < pc.min_side:
-            entry.reason = f"too small ({w}x{h} < min_side {pc.min_side})"
+        floor = min(pc.min_side, pc.upscale_min_side) if pc.upscale_small else pc.min_side
+        if min(w, h) < floor:
+            knob = "upscale_min_side" if pc.upscale_small else "min_side"
+            entry.reason = f"too small ({w}x{h} < {knob} {floor})"
             entries.append(entry)
             continue
         if max(w, h) / min(w, h) > pc.max_aspect:
@@ -142,11 +191,16 @@ def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
 
     # Write in original order so numbering is stable and human-friendly.
     kept.sort(key=lambda c: c[0].source)
+    upscaled: list[float] = []
     for idx, (entry, img, _) in enumerate(kept, start=1):
         w, h = img.size
-        scale = min(1.0, pc.max_side / max(w, h))
-        if scale < 1.0:
-            img = img.resize((round(w * scale), round(h * scale)), Image.LANCZOS)
+        scale = pc.min_side / min(w, h) if min(w, h) < pc.min_side else 1.0  # upscale small ones to min_side
+        scale = min(scale, pc.max_side / max(w, h))                          # never past max_side
+        if scale != 1.0:
+            img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
+        if scale > 1.0:
+            entry.extra["upscaled"] = round(scale, 3)
+            upscaled.append(scale)
         name = f"{idx:04d}_{_slug(Path(entry.source).stem)}.{pc.format}"
         dst = out_dir / name
         if pc.format == "jpg":
@@ -168,8 +222,29 @@ def prepare_dataset(cfg: PipelineConfig) -> list[ManifestEntry]:
         sum(e.status == "duplicate" for e in entries),
         sum(e.status == "rejected" for e in entries),
     )
-    if n_kept == 0:
-        raise ValueError("no usable images after filtering; see manifest.jsonl for reasons")
+    if upscaled:
+        heavy = sum(f > 2.0 for f in upscaled)
+        log.info(
+            "prepare: upscaled %d image(s) to a %d px short side (x%.2f-x%.2f)%s",
+            len(upscaled), pc.min_side, min(upscaled), max(upscaled),
+            f"; {heavy} by more than 2x will look soft, so prefer larger originals for those" if heavy else "",
+        )
+    problems = reject_summary(entries, pc)
+    for line in problems:
+        log.warning("prepare: %s", line)
+    skipped = ignored_files(src_dir)
+    if skipped:
+        log.warning(
+            "prepare: skipped %d file(s) with unsupported types (%s); convert them to JPG/PNG to use them",
+            sum(skipped.values()), ", ".join(f"{n}x {ext}" for ext, n in skipped.most_common()),
+        )
+    if problems:
+        log.info("prepare: per-image reasons are in %s", manifest)
+    if n_kept < max(1, pc.min_images):
+        raise ValueError(
+            f"only {n_kept} usable image(s) out of {len(entries)}; need at least {max(1, pc.min_images)} "
+            f"(15-40 is ideal). Fix what the lines above point at, then run `k2lora prepare --force`."
+        )
     return entries
 
 

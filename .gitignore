@@ -7,3 +7,4 @@ venv/
 runs/
 k2lora.yaml
 *.safetensors
+images

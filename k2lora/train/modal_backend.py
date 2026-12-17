@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from ..config import PipelineConfig
+from .aitk_config import model_options
 
 log = logging.getLogger(__name__)
 
@@ -58,8 +59,8 @@ class ModalBackend:
         return self._fn("check_setup").remote(models)
 
     # ---------------------------------------------------------------- data in
-    def upload_run(self, run_rel: str, dataset_dir: Path, aitk_yaml: str) -> None:
-        files = [p for p in sorted(dataset_dir.iterdir()) if p.is_file() and not p.name.startswith(".")]
+    def upload_run(self, run_rel: str, dataset_dir: Path, aitk_yaml: str, include_dataset: bool = True) -> None:
+        files = [p for p in sorted(dataset_dir.iterdir()) if p.is_file() and not p.name.startswith(".")] if include_dataset else []
         log.info("uploading %d dataset files to modal volume %s:/%s", len(files), self.cfg.modal.volume, run_rel)
         with self.volume.batch_upload(force=True) as batch:
             for p in files:
@@ -150,7 +151,7 @@ class ModalBackend:
         settings = {
             "model": e.model, "steps": e.steps, "guidance": e.guidance, "width": e.width, "height": e.height,
             "seed": e.seed, "lora_strength": e.lora_strength, "compare_baseline": e.compare_baseline,
-            "quantize": self.cfg.train.quantize,
+            "model_options": model_options(self.cfg.train),
         }
         return self._fn("evaluate", gpu=e.gpu).remote(run_rel, lora_rel, list(prompts), settings)
 

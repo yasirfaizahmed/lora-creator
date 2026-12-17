@@ -9,8 +9,11 @@ character:
   notes: ''
 prepare:
   min_side: 512
+  upscale_small: true
+  upscale_min_side: 128
   max_side: 2048
   max_aspect: 3.0
+  min_images: 5
   dedupe_threshold: 4
   format: jpg
   jpeg_quality: 95
@@ -21,6 +24,8 @@ caption:
   effort: medium
   qwen_model: Qwen/Qwen3-VL-8B-Instruct
   qwen_gpu: L40S
+  local_quantize: auto
+  local_max_side: 1024
   profile_sample_size: 12
   concurrency: 4
   max_caption_words: 90
@@ -37,10 +42,6 @@ train:
   batch_size: 1
   gradient_accumulation: 1
   optimizer: adamw8bit
-  resolutions:
-  - 512
-  - 768
-  - 1024
   caption_dropout: 0.05
   timestep_type: linear
   save_every: 250
@@ -49,14 +50,23 @@ train:
   max_sample_prompts: 4
   sample_guidance: 3.5
   seed: 42
-  quantize: false
-  cache_text_embeddings: false
+  # Memory settings (defaults shown). With train.backend: local, local.vram_preset picks them
+  # from your GPU's VRAM unless you set them here.
+  # resolutions: [512, 768, 1024]   (the 16gb preset uses [512, 768])
+  # quantize: false
+  # qtype: qfloat8                     (transformer; uint4 = 4-bit for 12-16 GB cards)
+  # cache_text_embeddings: false
+  # low_vram: null
+  # layer_offloading: false
+  # layer_offloading_transformer_percent: 1.0
+  # layer_offloading_text_encoder_percent: 1.0
   gpu: H100
   timeout_hours: 6.0
   fal_learning_rate: 0.0005
   fal_extra_args: {}
 eval:
   enabled: true
+  backend: auto
   model: krea/Krea-2-Turbo
   steps: 8
   guidance: 1.0
@@ -73,3 +83,13 @@ modal:
   hf_secret: huggingface
   aitk_image: ostris/aitoolkit:0.14.2
   environment: null
+local:
+  runner: native
+  aitk_dir: ~/ai-toolkit
+  aitk_ref: 512459554fec9f66efc3cad148b54cdebd530e98
+  python: ''
+  docker_image: ostris/aitoolkit:0.14.2
+  docker_args: []
+  hf_home: ''
+  gpu_index: 0
+  vram_preset: auto
